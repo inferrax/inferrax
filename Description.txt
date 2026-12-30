@@ -1,0 +1,1 @@
+Install inferrax - Independent Rust + Metal 4.1 LLM inference and serving engine for Apple Silicon — runs 95B MoE models in ~23 GiB RAM

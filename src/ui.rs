@@ -1,0 +1,2550 @@
+//! Zero-dependency Cyberpunk / Sci-Fi terminal UI & real-time telemetry engine for `inferrax`.
+//!
+//! Automatically adapts to TTY vs piped streams, detects 24-bit TrueColor vs 256-color
+//! terminals, queries terminal dimensions via `ioctl(TIOCGWINSZ)`, and honors `NO_COLOR`,
+//! `CLICOLOR=0`, and `CLICOLOR_FORCE=1`. All rich chrome and live dashboards go to `stderr`
+//! so machine-readable `stdout` stays completely clean.
+
+use std::collections::VecDeque;
+use std::env;
+use std::io::{self, IsTerminal, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Color and terminal capability for a target stream.
+#[derive(Clone, Copy)]
+pub struct Style {
+    pub color: bool,
+    pub truecolor: bool,
+    pub tty: bool,
+}
+
+impl Style {
+    pub fn stdout() -> Self {
+        let tty = io::stdout().is_terminal();
+        let color = should_color(tty);
+        Self {
+            color,
+            truecolor: color && detect_truecolor(),
+            tty,
+        }
+    }
+
+    pub fn stderr() -> Self {
+        let tty = io::stderr().is_terminal();
+        let color = should_color(tty);
+        Self {
+            color,
+            truecolor: color && detect_truecolor(),
+            tty,
+        }
+    }
+
+    pub fn wrap(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// TrueColor RGB foreground with automatic 256-color fallback.
+    pub fn rgb(&self, r: u8, g: u8, b: u8, fallback_256: u8, bold: bool, text: &str) -> String {
+        if !self.color {
+            return text.to_owned();
+        }
+        let b_pfx = if bold { "1;" } else { "" };
+        if self.truecolor {
+            format!("\x1b[{b_pfx}38;2;{r};{g};{b}m{text}\x1b[0m")
+        } else {
+            format!("\x1b[{b_pfx}38;5;{fallback_256}m{text}\x1b[0m")
+        }
+    }
+
+    pub fn bold(&self, s: &str) -> String { self.wrap("1", s) }
+    pub fn dim(&self, s: &str) -> String { self.wrap("2", s) }
+    pub fn italic(&self, s: &str) -> String { self.wrap("3", s) }
+
+    // Cyberpunk Neon Palette
+    pub fn cyan(&self, s: &str) -> String { self.rgb(0, 245, 255, 51, false, s) }
+    pub fn cyan_bold(&self, s: &str) -> String { self.rgb(0, 245, 255, 51, true, s) }
+    pub fn magenta(&self, s: &str) -> String { self.rgb(255, 42, 133, 199, false, s) }
+    pub fn magenta_bold(&self, s: &str) -> String { self.rgb(255, 42, 133, 199, true, s) }
+    pub fn indigo(&self, s: &str) -> String { self.rgb(168, 85, 247, 141, false, s) }
+    pub fn indigo_bold(&self, s: &str) -> String { self.rgb(168, 85, 247, 141, true, s) }
+    pub fn green(&self, s: &str) -> String { self.rgb(0, 255, 156, 48, false, s) }
+    pub fn green_bold(&self, s: &str) -> String { self.rgb(0, 255, 156, 48, true, s) }
+    pub fn amber(&self, s: &str) -> String { self.rgb(255, 184, 0, 220, false, s) }
+    pub fn amber_bold(&self, s: &str) -> String { self.rgb(255, 184, 0, 220, true, s) }
+    pub fn red_bold(&self, s: &str) -> String { self.rgb(255, 59, 92, 203, true, s) }
+    pub fn muted(&self, s: &str) -> String { self.rgb(138, 155, 180, 245, false, s) }
+    pub fn border(&self, s: &str) -> String { self.rgb(52, 82, 110, 240, false, s) }
+    pub fn border_glow(&self, s: &str) -> String { self.rgb(0, 175, 215, 38, false, s) }
+    pub fn grid(&self, s: &str) -> String { self.rgb(42, 56, 76, 238, false, s) }
+    pub fn white_bold(&self, s: &str) -> String { self.rgb(238, 246, 255, 255, true, s) }
+
+    pub fn badge_cyan(&self, s: &str) -> String {
+        if !self.color {
+            return format!("[{s}]");
+        }
+        if self.truecolor {
+            format!("\x1b[1;38;2;8;14;24;48;2;0;245;255m {s} \x1b[0m")
+        } else {
+            format!("\x1b[1;38;5;16;48;5;51m {s} \x1b[0m")
+        }
+    }
+
+    pub fn badge_magenta(&self, s: &str) -> String {
+        if !self.color {
+            return format!("[{s}]");
+        }
+        if self.truecolor {
+            format!("\x1b[1;38;2;255;255;255;48;2;255;42;133m {s} \x1b[0m")
+        } else {
+            format!("\x1b[1;38;5;255;48;5;199m {s} \x1b[0m")
+        }
+    }
+
+    pub fn badge_indigo(&self, s: &str) -> String {
+        if !self.color {
+            return format!("[{s}]");
+        }
+        if self.truecolor {
+            format!("\x1b[1;38;2;255;255;255;48;2;139;61;255m {s} \x1b[0m")
+        } else {
+            format!("\x1b[1;38;5;255;48;5;99m {s} \x1b[0m")
+        }
+    }
+
+    pub fn badge_green(&self, s: &str) -> String {
+        if !self.color {
+            return format!("[{s}]");
+        }
+        if self.truecolor {
+            format!("\x1b[1;38;2;8;16;14;48;2;0;255;156m {s} \x1b[0m")
+        } else {
+            format!("\x1b[1;38;5;16;48;5;48m {s} \x1b[0m")
+        }
+    }
+
+    pub fn badge_amber(&self, s: &str) -> String {
+        if !self.color {
+            return format!("[{s}]");
+        }
+        if self.truecolor {
+            format!("\x1b[1;38;2;16;12;4;48;2;255;184;0m {s} \x1b[0m")
+        } else {
+            format!("\x1b[1;38;5;16;48;5;220m {s} \x1b[0m")
+        }
+    }
+
+    pub fn pill(&self, code: &str, s: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_owned()
+        }
+    }
+}
+
+/// Returns `true` when `TERM` is explicitly `dumb` (ANSI cursor-control escape codes unsafe).
+pub fn is_dumb_term() -> bool {
+    env::var("TERM")
+        .map(|t| t.eq_ignore_ascii_case("dumb"))
+        .unwrap_or(false)
+}
+
+fn should_color(is_tty: bool) -> bool {
+    if env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if let Ok(v) = env::var("CLICOLOR_FORCE") {
+        if v != "0" && !v.is_empty() {
+            return true;
+        }
+    }
+    if let Ok(v) = env::var("CLICOLOR") {
+        if v == "0" {
+            return false;
+        }
+    }
+    is_tty && !is_dumb_term()
+}
+
+fn detect_truecolor() -> bool {
+    if let Ok(ct) = env::var("COLORTERM") {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("truecolor") || lower.contains("24bit") {
+            return true;
+        }
+    }
+    if let Ok(tp) = env::var("TERM_PROGRAM") {
+        let lower = tp.to_ascii_lowercase();
+        if lower.contains("ghostty")
+            || lower.contains("iterm")
+            || lower.contains("wezterm")
+            || lower.contains("warp")
+            || lower.contains("vscode")
+            || lower.contains("kitty")
+            || lower.contains("alacritty")
+            || lower.contains("rex")
+            || lower.contains("rio")
+        {
+            return true;
+        }
+    }
+    if let Ok(term) = env::var("TERM") {
+        if term.contains("direct") || term.contains("ghostty") || term.contains("kitty") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Query `(cols, rows)` of stderr TTY via macOS `ioctl(TIOCGWINSZ)` without external crates.
+pub fn term_size() -> (usize, usize) {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct WinSize {
+            ws_row: u16,
+            ws_col: u16,
+            ws_xpixel: u16,
+            ws_ypixel: u16,
+        }
+        const TIOCGWINSZ: u64 = 0x4008_7468;
+        unsafe extern "C" {
+            fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+        }
+        let mut ws = WinSize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // Try stderr (2), stdout (1), stdin (0) in order.
+        for fd in [2, 1, 0] {
+            // SAFETY: `ws` is a valid `WinSize` struct for `TIOCGWINSZ`.
+            let rc = unsafe { ioctl(fd, TIOCGWINSZ as std::ffi::c_ulong, &mut ws as *mut WinSize) };
+            if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+                return (ws.ws_col as usize, ws.ws_row as usize);
+            }
+        }
+    }
+    let cols = env::var("COLUMNS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&c| c > 0)
+        .unwrap_or(116);
+    let rows = env::var("LINES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&r| r > 0)
+        .unwrap_or(34);
+    (cols, rows)
+}
+
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    // Zero-width variation selectors & joiners.
+    if matches!(u, 0x200B..=0x200D | 0xFE00..=0xFE0F) {
+        return 0;
+    }
+    // Common East Asian Wide / full-width / double-cell emoji ranges (including `⚡` U+26A1).
+    if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x26A1
+            | 0x2705
+            | 0x274C
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Visual column width ignoring ANSI escape sequences and accounting for wide glyphs.
+pub fn visible_len(s: &str) -> usize {
+    let mut len = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if ('@'..='~').contains(&nc) {
+                    break;
+                }
+            }
+        } else {
+            len += char_display_width(c);
+        }
+    }
+    len
+}
+
+/// Truncate an ANSI-colored string to at most `max_cols` visible columns,
+/// preserving ANSI sequences cleanly and closing with reset when truncated.
+pub fn truncate_ansi(s: &str, max_cols: usize) -> String {
+    if visible_len(s) <= max_cols {
+        return s.to_owned();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut vis = 0usize;
+    let mut has_ansi = false;
+    let mut chars = s.chars().peekable();
+    let limit = max_cols.saturating_sub(1);
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            has_ansi = true;
+            out.push(c);
+            if let Some(br) = chars.next() {
+                out.push(br);
+            }
+            for nc in chars.by_ref() {
+                out.push(nc);
+                if ('@'..='~').contains(&nc) {
+                    break;
+                }
+            }
+        } else {
+            let cw = char_display_width(c);
+            if vis + cw > limit {
+                out.push('…');
+                break;
+            }
+            out.push(c);
+            vis += cw;
+        }
+    }
+    if has_ansi {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// Pad or truncate an ANSI string to exact visible width `width`.
+pub fn fit_ansi(s: &str, width: usize) -> String {
+    let mut t = truncate_ansi(s, width);
+    let vis = visible_len(&t);
+    if vis < width {
+        t.push_str(&" ".repeat(width - vis));
+    }
+    t
+}
+
+/// Cyberpunk tactical HUD panel with exact outer width `outer_w`.
+pub fn render_hud_panel(
+    st: Style,
+    title: &str,
+    right_tag: &str,
+    lines: &[String],
+    outer_w: usize,
+) -> Vec<String> {
+    let outer_w = outer_w.max(20);
+    let inner_w = outer_w.saturating_sub(4); // "┃ " + content + " ┃"
+    let mut rows = Vec::with_capacity(lines.len() + 2);
+
+    // Top border: ┏━━◢ TITLE ◣━━━━━━━━[ TAG ]━━┓
+    let left_prefix = format!("{} ", st.border_glow("┏━━◢"));
+    let title_part = format!("{title} {}", st.border_glow("◣"));
+    let right_part = if right_tag.is_empty() {
+        st.border_glow("━━┓")
+    } else {
+        format!(
+            "{} {} {}",
+            st.border("["),
+            right_tag,
+            st.border_glow("]━━┓")
+        )
+    };
+    let used = visible_len(&left_prefix) + visible_len(&title_part) + visible_len(&right_part);
+    let fill = outer_w.saturating_sub(used);
+    let top = format!(
+        "{left_prefix}{title_part}{}{right_part}",
+        st.border(&"━".repeat(fill))
+    );
+    rows.push(fit_ansi(&top, outer_w));
+
+    for line in lines {
+        let content = fit_ansi(line, inner_w);
+        rows.push(format!(
+            "{} {content} {}",
+            st.border("┃"),
+            st.border("┃")
+        ));
+    }
+
+    let bot = format!(
+        "{}{}{}",
+        st.border_glow("┗━"),
+        st.border(&"━".repeat(outer_w.saturating_sub(4))),
+        st.border_glow("━┛")
+    );
+    rows.push(bot);
+    rows
+}
+
+/// Render a Cyberpunk tactical HUD card as a multiline string.
+pub fn render_card(st: Style, title: &str, lines: &[String], min_width: usize) -> String {
+    let content_w = lines
+        .iter()
+        .map(|l| visible_len(l))
+        .max()
+        .unwrap_or(0)
+        .max(visible_len(title) + 8)
+        .max(min_width);
+    let outer_w = content_w + 4;
+    let panel = render_hud_panel(st, title, "", lines, outer_w);
+    let mut out = String::new();
+    for row in panel {
+        out.push_str("  ");
+        out.push_str(&row);
+        out.push('\n');
+    }
+    out
+}
+
+/// Combine two equal-height panel columns side by side with a 1-space gutter.
+pub fn join_panels_lr(left: &[String], right: &[String]) -> Vec<String> {
+    let n = left.len().max(right.len());
+    let lw = left.first().map(|s| visible_len(s)).unwrap_or(0);
+    let rw = right.first().map(|s| visible_len(s)).unwrap_or(0);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let l = left
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| " ".repeat(lw));
+        let r = right
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| " ".repeat(rw));
+        out.push(format!("{l} {r}"));
+    }
+    out
+}
+
+// ============================================================================
+// High-Resolution Sci-Fi Charts (2x4 Unicode Braille, Sparklines, HUD Gauges)
+// ============================================================================
+
+/// Color palette themes for Braille waveform charts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChartTheme {
+    /// Electric Cyan -> Cyber Violet -> Hot Magenta (throughput / velocity).
+    CyberVelocity,
+    /// Acid Emerald -> Electric Cyan -> Solar Amber -> Laser Red (memory / load).
+    ThermalMem,
+    /// Plasma Violet -> Neon Magenta (latency / TTFT).
+    PlasmaLatency,
+}
+
+/// Color themes for segmented HUD progress bars.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BarTheme {
+    Cyan,
+    Emerald,
+    Violet,
+    /// Automatically shifts Emerald -> Cyan -> Amber -> Magenta/Red as utilization grows.
+    Thermal,
+}
+
+/// Render a glowing segmented cyberpunk HUD bar (`▰`/`▱`).
+pub fn render_hud_bar(st: Style, ratio: f64, width: usize, theme: BarTheme) -> String {
+    let width = width.max(4);
+    let r = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = ((r * width as f64).round() as usize).min(width);
+    let empty = width - filled;
+    let fill_str = "▰".repeat(filled);
+    let empty_str = "▱".repeat(empty);
+    let colored_fill = match theme {
+        BarTheme::Cyan => st.cyan_bold(&fill_str),
+        BarTheme::Emerald => st.green_bold(&fill_str),
+        BarTheme::Violet => st.indigo_bold(&fill_str),
+        BarTheme::Thermal => {
+            if r >= 0.90 {
+                st.red_bold(&fill_str)
+            } else if r >= 0.72 {
+                st.amber_bold(&fill_str)
+            } else if r >= 0.45 {
+                st.cyan_bold(&fill_str)
+            } else {
+                st.green_bold(&fill_str)
+            }
+        }
+    };
+    format!("{colored_fill}{}", st.grid(&empty_str))
+}
+
+/// Render an 8-level colored Unicode sparkline (`▁▂▃▄▅▆▇█`) from recent samples.
+pub fn render_sparkline(st: Style, samples: &[f64], max_cols: usize) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if max_cols == 0 {
+        return String::new();
+    }
+    if samples.is_empty() {
+        return st.grid(&"·".repeat(max_cols.min(16)));
+    }
+    let slice = if samples.len() > max_cols {
+        &samples[samples.len() - max_cols..]
+    } else {
+        samples
+    };
+    let max_v = slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0f64, f64::max)
+        .max(1e-6);
+    let mut out = String::new();
+    for &v in slice {
+        let norm = if v.is_finite() && v > 0.0 {
+            (v / max_v).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let idx = ((norm * 7.0).round() as usize).min(7);
+        let ch = BLOCKS[idx].to_string();
+        let painted = if norm >= 0.85 {
+            st.magenta_bold(&ch)
+        } else if norm >= 0.55 {
+            st.cyan_bold(&ch)
+        } else if norm >= 0.25 {
+            st.indigo(&ch)
+        } else {
+            st.muted(&ch)
+        };
+        out.push_str(&painted);
+    }
+    out
+}
+
+/// Render a high-resolution 2×4 Unicode Braille waveform chart (`width_cols × height_rows`).
+///
+/// Each character cell maps 2 horizontal subpixels × 4 vertical subpixels into a Braille
+/// glyph (`U+2800..U+28FF`), yielding sharp oscilloscope-style curves with subtle area fill,
+/// Y-axis scale readouts, and vertical neon color gradients.
+pub fn render_braille_chart(
+    st: Style,
+    samples: &[f64],
+    total_width: usize,
+    height_rows: usize,
+    theme: ChartTheme,
+    unit: &str,
+    floor_zero: bool,
+) -> Vec<String> {
+    let height_rows = height_rows.clamp(2, 12);
+    let axis_w = 8usize; // e.g. " 180.0 ┤"
+    let plot_cols = if total_width > axis_w {
+        total_width - axis_w
+    } else {
+        1
+    };
+    let sub_w = plot_cols * 2;
+    let sub_h = height_rows * 4;
+
+    let finite: Vec<f64> = samples
+        .iter()
+        .copied()
+        .map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+        .collect();
+    let raw_max = finite.iter().copied().fold(0.0f64, f64::max);
+    let raw_min = if floor_zero {
+        0.0
+    } else {
+        finite
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+            .min(raw_max)
+    };
+    let y_min = if raw_min.is_finite() { raw_min } else { 0.0 };
+    let y_max = if raw_max <= y_min + 1e-6 {
+        let bumped = y_min + 10.0;
+        if bumped.is_finite() {
+            bumped.max(1.0)
+        } else {
+            y_min
+        }
+    } else {
+        let padded = raw_max * 1.12;
+        if padded.is_finite() { padded } else { raw_max }
+    };
+    let span = (y_max - y_min).max(1e-6);
+
+    // Subpixel bitmap: bitmask per (row, col)
+    let mut bits = vec![vec![0u8; plot_cols]; height_rows];
+    // Track which cells are on the main curve vs faint fill under curve.
+    let mut on_curve = vec![vec![false; plot_cols]; height_rows];
+
+    // Braille dot bit positions for (dx in 0..2, dy in 0..4 top-to-bottom):
+    const DOT_BIT: [[u8; 4]; 2] = [
+        [0x01, 0x02, 0x04, 0x40], // left column (dots 1,2,3,7)
+        [0x08, 0x10, 0x20, 0x80], // right column (dots 4,5,6,8)
+    ];
+
+    let set_px = |bits: &mut [Vec<u8>], x: usize, y_from_top: usize| {
+        if x < sub_w && y_from_top < sub_h {
+            let col = x / 2;
+            let row = y_from_top / 4;
+            let dx = x % 2;
+            let dy = y_from_top % 4;
+            bits[row][col] |= DOT_BIT[dx][dy];
+        }
+    };
+
+    if !finite.is_empty() {
+        // Right-align samples so the newest data enters from the right like a real oscilloscope!
+        let n = finite.len();
+        let visible_n = n.min(sub_w);
+        let slice = &finite[n - visible_n..];
+        let x_start = sub_w - visible_n;
+
+        let to_y = |val: f64| -> usize {
+            let norm = ((val - y_min) / span).clamp(0.0, 1.0);
+            let y_up = (norm * (sub_h - 1) as f64).round() as usize;
+            (sub_h - 1).saturating_sub(y_up)
+        };
+
+        let mut prev_y: Option<usize> = None;
+        for (i, &val) in slice.iter().enumerate() {
+            let x = x_start + i;
+            let y = to_y(val);
+            set_px(&mut bits, x, y);
+            on_curve[y / 4][x / 2] = true;
+            // Connect steep vertical jumps cleanly between adjacent samples.
+            if let Some(py) = prev_y {
+                let lo = py.min(y);
+                let hi = py.max(y);
+                for yy in lo..=hi {
+                    set_px(&mut bits, x, yy);
+                    on_curve[yy / 4][x / 2] = true;
+                }
+            }
+            // Subtle cyberpunk scanline fill below curve (every 2nd vertical dot on alternating x).
+            if val > y_min + 1e-6 {
+                let mut fy = y + 2;
+                while fy < sub_h {
+                    if (fy + x).is_multiple_of(2) {
+                        set_px(&mut bits, x, fy);
+                    }
+                    fy += 2;
+                }
+            }
+            prev_y = Some(y);
+        }
+    }
+
+    let fmt_axis = |v: f64| -> String {
+        if !v.is_finite() {
+            "   inf".to_owned()
+        } else if v >= 1e12 {
+            format!("{:>6.0e}", v)
+                .chars()
+                .take(6)
+                .collect::<String>()
+        } else if v >= 1e11 {
+            format!("{:>5.0}G", v / 1e9)
+        } else if v >= 1e9 {
+            format!("{:>5.1}G", v / 1e9)
+        } else if v >= 1e8 {
+            format!("{:>5.0}M", v / 1e6)
+        } else if v >= 1e6 {
+            format!("{:>5.1}M", v / 1e6)
+        } else if v >= 1000.0 {
+            format!("{:>5.0}{}", v / 1000.0, if unit == "ms" { "s" } else { "k" })
+        } else if v >= 100.0 {
+            format!("{:>6.0}", v)
+        } else if v >= 10.0 {
+            format!("{:>6.1}", v)
+        } else {
+            format!("{:>6.2}", v)
+        }
+    };
+
+    let mut out = Vec::with_capacity(height_rows);
+    for r in 0..height_rows {
+        let y_lbl = if r == 0 {
+            fmt_axis(y_max)
+        } else if r == height_rows - 1 {
+            fmt_axis(y_min)
+        } else if r == height_rows / 2 {
+            fmt_axis((y_max + y_min) * 0.5)
+        } else {
+            "      ".to_owned()
+        };
+        let mut line = format!("{} {}", st.muted(&y_lbl), st.border("┤"));
+        let row_t = if height_rows > 1 {
+            1.0 - (r as f64 / (height_rows - 1) as f64)
+        } else {
+            1.0
+        };
+        for c in 0..plot_cols {
+            let mask = bits[r][c];
+            if mask == 0 {
+                // Subtle horizontal baseline/midline telemetry dots
+                if r == height_rows - 1 {
+                    line.push_str(&st.grid("┈"));
+                } else if r == height_rows / 2 && c.is_multiple_of(3) {
+                    line.push_str(&st.grid("·"));
+                } else {
+                    line.push(' ');
+                }
+            } else {
+                let ch = char::from_u32(0x2800 + mask as u32)
+                    .unwrap_or('⣿')
+                    .to_string();
+                let bright = on_curve[r][c];
+                let painted = match theme {
+                    ChartTheme::CyberVelocity => {
+                        if row_t >= 0.72 {
+                            if bright { st.magenta_bold(&ch) } else { st.magenta(&ch) }
+                        } else if row_t >= 0.35 {
+                            if bright { st.cyan_bold(&ch) } else { st.cyan(&ch) }
+                        } else if bright {
+                            st.indigo_bold(&ch)
+                        } else {
+                            st.indigo(&ch)
+                        }
+                    }
+                    ChartTheme::ThermalMem => {
+                        if row_t >= 0.75 {
+                            if bright { st.amber_bold(&ch) } else { st.amber(&ch) }
+                        } else if row_t >= 0.35 {
+                            if bright { st.green_bold(&ch) } else { st.green(&ch) }
+                        } else if bright {
+                            st.cyan(&ch)
+                        } else {
+                            st.border_glow(&ch)
+                        }
+                    }
+                    ChartTheme::PlasmaLatency => {
+                        if row_t >= 0.65 {
+                            if bright { st.red_bold(&ch) } else { st.magenta(&ch) }
+                        } else if bright {
+                            st.indigo_bold(&ch)
+                        } else {
+                            st.indigo(&ch)
+                        }
+                    }
+                };
+                line.push_str(&painted);
+            }
+        }
+        if total_width < axis_w + plot_cols {
+            out.push(truncate_ansi(&line, total_width));
+        } else {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Render a horizontal neon bar chart (great for `inspect` dtype distribution & stats).
+pub fn render_hbar_chart(
+    st: Style,
+    rows: &[(String, f64, String)],
+    bar_width: usize,
+) -> Vec<String> {
+    let max_val = rows
+        .iter()
+        .map(|(_, v, _)| *v)
+        .fold(0.0f64, f64::max)
+        .max(1e-9);
+    let lbl_w = rows.iter().map(|(l, _, _)| l.len()).max().unwrap_or(6).max(6);
+    let themes = [
+        BarTheme::Cyan,
+        BarTheme::Violet,
+        BarTheme::Emerald,
+        BarTheme::Thermal,
+    ];
+    rows.iter()
+        .enumerate()
+        .map(|(idx, (label, val, detail))| {
+            let ratio = (*val / max_val).clamp(0.0, 1.0);
+            let bar = render_hud_bar(st, ratio, bar_width, themes[idx % themes.len()]);
+            format!(
+                "{}  {bar}  {}",
+                st.cyan_bold(&format!("{label:<lbl_w$}")),
+                st.white_bold(detail),
+            )
+        })
+        .collect()
+}
+
+// ============================================================================
+// Cyberpunk Banner & Animated Neural Pulse Spinner
+// ============================================================================
+
+/// Cyberpunk neon-gradient header banner for help, serve, chat, and inspect.
+fn metal_version_badge() -> &'static str {
+    unsafe extern "C" {
+        fn emlx_metal_runtime_version() -> u32;
+    }
+    // SAFETY: pure C function querying macOS Metal availability and env cap.
+    match unsafe { emlx_metal_runtime_version() } {
+        410 => "METAL 4.1",
+        400 => "METAL 4.0",
+        _ => "METAL 3",
+    }
+}
+
+pub fn banner(st: Style) -> String {
+    let mut out = String::new();
+    let logo = [
+        ("▀█▀ █▄ █ █▀▀ █▀▀ █▀█ █▀█ ▄▀█ ▀▄▀", (0, 245, 255), 51u8),
+        (" █  █ ▀█ █▀  ██▄ █▀▄ █▀▄ █▀█ █ █", (128, 120, 255), 111u8),
+        ("▀▀▀ ▀  ▀ ▀   ▀▀▀ ▀ ▀ ▀ ▀ ▀ ▀ ▀ ▀", (255, 42, 133), 199u8),
+    ];
+    out.push('\n');
+    for (i, (row, (r, g, b), f256)) in logo.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&st.rgb(*r, *g, *b, *f256, true, row));
+        if i == 0 {
+            out.push_str("   ");
+            out.push_str(&st.badge_magenta(&format!("v{VERSION}")));
+            out.push(' ');
+            out.push_str(&st.badge_cyan(metal_version_badge()));
+            out.push(' ');
+            out.push_str(&st.badge_indigo("NEURAL DECK"));
+        } else if i == 1 {
+            out.push_str("   ");
+            out.push_str(&st.white_bold("Apple Silicon LLM Inference & Speculative Serving Engine"));
+        } else if i == 2 {
+            out.push_str("   ");
+            out.push_str(&st.muted("SYS::RUST // NATIVE-METAL // ESURGE-BATCH // DFLASH2+MTP"));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "  {}\n\n",
+        st.border_glow("◢━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◣")
+    ));
+    out
+}
+
+/// Animated cyberpunk plasma scanner spinner on TTY stderr; silent single line when non-TTY.
+pub struct Spinner {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    started: Instant,
+    st: Style,
+    label: String,
+}
+
+fn hardware_chip_badge() -> &'static str {
+    static BADGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BADGE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn sysctlbyname(
+                    name: *const std::ffi::c_char,
+                    oldp: *mut std::ffi::c_void,
+                    oldlenp: *mut usize,
+                    newp: *const std::ffi::c_void,
+                    newlen: usize,
+                ) -> std::ffi::c_int;
+            }
+            let mut buf = [0u8; 128];
+            let mut len = buf.len();
+            let key = b"machdep.cpu.brand_string\0";
+            // SAFETY: valid NUL-terminated sysctl key and writable output buffer.
+            let rc = unsafe {
+                sysctlbyname(
+                    key.as_ptr().cast(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc == 0 && len > 0 {
+                let end = buf[..len.min(buf.len())]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(len.min(buf.len()));
+                if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                    let clean = s.trim();
+                    if !clean.is_empty() {
+                        let short = clean
+                            .strip_prefix("Apple ")
+                            .or_else(|| clean.strip_prefix("APPLE "))
+                            .unwrap_or(clean)
+                            .to_ascii_uppercase()
+                            .replace(' ', "-");
+                        return format!("{short} // UNIFIED");
+                    }
+                }
+            }
+        }
+        "APPLE-SILICON // UNIFIED".to_owned()
+    })
+}
+
+impl Spinner {
+    pub fn start(label: impl Into<String>) -> Self {
+        let label = label.into();
+        let st = Style::stderr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let animate = st.tty && !is_dumb_term();
+        let handle = if animate {
+            let stop_c = Arc::clone(&stop);
+            let lbl = label.clone();
+            Some(thread::spawn(move || {
+                const GLYPHS: [&str; 8] = ["◢", "◣", "◤", "◥", "◈", "◇", "◈", "⟁"];
+                const TRACK: usize = 12;
+                let mut i = 0usize;
+                let mut err = io::stderr();
+                while !stop_c.load(Ordering::Relaxed) {
+                    let elapsed = started.elapsed().as_secs_f32();
+                    // Ping-pong glowing beam along 12-cell scanner bar
+                    let cycle = TRACK * 2 - 2;
+                    let pos = i % cycle;
+                    let head = if pos < TRACK { pos } else { cycle - pos };
+                    let mut bar = String::with_capacity(TRACK * 12);
+                    for c in 0..TRACK {
+                        let d = c.abs_diff(head);
+                        let seg = match d {
+                            0 => st.magenta_bold("█"),
+                            1 => st.cyan_bold("▓"),
+                            2 => st.indigo("▒"),
+                            _ => st.grid("░"),
+                        };
+                        bar.push_str(&seg);
+                    }
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2K  {} {} {} {} {}",
+                        st.cyan_bold(GLYPHS[i % GLYPHS.len()]),
+                        st.border("["),
+                        bar,
+                        st.border("]"),
+                        format!("{} {}", st.white_bold(&lbl), st.muted(&format!("{elapsed:.1}s"))),
+                    );
+                    let _ = err.flush();
+                    i += 1;
+                    thread::sleep(Duration::from_millis(70));
+                }
+            }))
+        } else {
+            None
+        };
+        Self {
+            stop,
+            handle,
+            started,
+            st,
+            label,
+        }
+    }
+
+    pub fn finish_ok(mut self, summary: &str) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let secs = self.started.elapsed().as_secs_f32();
+        let mut err = io::stderr();
+        if self.st.tty && !is_dumb_term() {
+            let _ = writeln!(
+                err,
+                "\r\x1b[2K  {} {} {}",
+                self.st.green_bold("◢ ONLINE ◣"),
+                summary,
+                self.st.muted(&format!("({secs:.2}s)")),
+            );
+        } else {
+            let _ = writeln!(err, "ready: {summary} ({secs:.2}s)");
+        }
+    }
+
+    /// Stop the spinner and clear its progress line cleanly without printing a duplicate error.
+    pub fn finish_clear(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if self.st.tty && !is_dumb_term() {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+
+    pub fn finish_err(mut self, msg: &str) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let mut err = io::stderr();
+        if self.st.tty && !is_dumb_term() {
+            let _ = writeln!(
+                err,
+                "\r\x1b[2K  {} {}: {}",
+                self.st.red_bold("◢ FAULT ◣"),
+                self.label,
+                msg,
+            );
+        }
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Print a cleanly styled error message to stderr.
+pub fn print_error(msg: &str) {
+    let st = Style::stderr();
+    if st.color {
+        eprintln!("\n  {} {}\n", st.red_bold("◢ ERROR ◣"), msg);
+    } else {
+        eprintln!("inferrax: {msg}");
+    }
+}
+
+/// Format an HH:MM:SS UTC clock stamp without external crates.
+pub fn clock_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day_secs = secs % 86400;
+    let h = day_secs / 3600;
+    let m = (day_secs % 3600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Format elapsed seconds as `HH:MM:SS`.
+pub fn fmt_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Format a byte count into human-friendly B / KiB / MiB / GiB.
+pub fn fmt_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if bytes < 1024 * 1024 {
+        return format!("{:.1} KiB", bytes as f64 / 1024.0);
+    }
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 1.0 {
+        format!("{gib:.2} GiB")
+    } else {
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mib:.1} MiB")
+    }
+}
+
+/// Format a count with thousands commas (e.g. `131,072`).
+pub fn fmt_num(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+// ============================================================================
+// Live Cyberpunk Telemetry Dashboard for `inferrax serve`
+// ============================================================================
+
+/// RAII alternate-screen + hidden-cursor guard. Restores terminal cleanly on drop.
+pub struct TuiGuard {
+    active: bool,
+}
+
+impl TuiGuard {
+    pub fn enter() -> Self {
+        let mut err = io::stderr();
+        // Enter alternate screen buffer, hide cursor, clear screen.
+        let _ = write!(err, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        let _ = err.flush();
+        Self { active: true }
+    }
+
+    pub fn leave(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut err = io::stderr();
+            let _ = write!(err, "\x1b[?25h\x1b[?1049l");
+            let _ = err.flush();
+        }
+    }
+}
+
+impl Drop for TuiGuard {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// Static server metadata displayed in the cyberpunk dashboard header & footer.
+#[derive(Clone, Debug)]
+pub struct DashboardMeta {
+    pub addr: String,
+    pub model_name: String,
+    pub harness: String,
+    pub template: String,
+    pub thinking: String,
+    pub weights_fmt: String,
+    pub act_quant: String,
+    pub max_model_len: usize,
+    pub concurrency: usize,
+    pub token_budget: usize,
+    pub spec_label: String,
+    pub kv_fmt: String,
+    pub expert_budget_bytes: usize,
+    pub total_ram_bytes: u64,
+}
+
+/// Live in-flight request row for the Neural Stream panel.
+#[derive(Clone, Debug)]
+pub struct LiveReqView {
+    pub method: String,
+    pub path: String,
+    pub stream: bool,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub disk_tokens: usize,
+    pub output_tokens: usize,
+    pub elapsed_ms: f64,
+    pub ttft_ms: Option<f64>,
+    pub live_tok_s: f64,
+}
+
+/// Completed request record shown in the Neural Stream panel.
+#[derive(Clone, Debug)]
+pub struct CompletedReqView {
+    pub clock: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub stream: bool,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub disk_tokens: usize,
+    pub miss_lcp: usize,
+    pub miss_cached_len: usize,
+    pub output_tokens: usize,
+    pub elapsed_ms: f64,
+    pub ttft_ms: Option<f64>,
+    pub tok_s: f64,
+    pub used_thinking: bool,
+    pub used_tools: bool,
+}
+
+/// Snapshot fed into [`DashboardState::render_frame`] every refresh tick.
+#[derive(Clone, Debug, Default)]
+pub struct DashboardSample {
+    pub active_requests: usize,
+    pub total_requests: u64,
+    pub total_tokens_generated: u64,
+    pub prefix_capacity: usize,
+    pub prefix_entries: usize,
+    pub prefix_hits: usize,
+    pub prefix_misses: usize,
+    pub prefix_cached_tokens: usize,
+    pub disk_enabled: bool,
+    pub disk_entries: usize,
+    pub disk_bytes: u64,
+    pub disk_cap_bytes: u64,
+    pub disk_hits: u64,
+    pub disk_misses: u64,
+    pub disk_tokens_restored: u64,
+    pub draft_verified: usize,
+    pub draft_accepted: usize,
+    pub draft_replayed: usize,
+    pub expert_resident_bytes: usize,
+    pub expert_hits: usize,
+    pub expert_misses: usize,
+    pub shared_cache_bytes: usize,
+    pub phys_footprint_bytes: u64,
+    pub phys_footprint_peak_bytes: u64,
+    pub metal_allocated_bytes: u64,
+    pub in_flight: Vec<LiveReqView>,
+    pub recent: Vec<CompletedReqView>,
+}
+
+/// Rolling telemetry history for the live cyberpunk serve dashboard.
+pub struct DashboardState {
+    started: Instant,
+    last_sample_at: Instant,
+    last_total_tokens: u64,
+    tick: usize,
+    pub tps_history: VecDeque<f64>,
+    pub mem_gib_history: VecDeque<f64>,
+    pub ttft_ms_history: VecDeque<f64>,
+    pub peak_tps: f64,
+    last_completed_count: u64,
+}
+
+impl DashboardState {
+    const MAX_SAMPLES: usize = 96;
+
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_sample_at: now,
+            last_total_tokens: 0,
+            tick: 0,
+            tps_history: VecDeque::with_capacity(Self::MAX_SAMPLES),
+            mem_gib_history: VecDeque::with_capacity(Self::MAX_SAMPLES),
+            ttft_ms_history: VecDeque::with_capacity(Self::MAX_SAMPLES),
+            peak_tps: 0.0,
+            last_completed_count: 0,
+        }
+    }
+
+    /// Ingest a fresh server snapshot and update live oscilloscope series.
+    pub fn push_sample(&mut self, s: &DashboardSample) {
+        self.tick = self.tick.wrapping_add(1);
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_sample_at).as_secs_f64().max(0.05);
+        let d_tok = s.total_tokens_generated.saturating_sub(self.last_total_tokens);
+        self.last_total_tokens = s.total_tokens_generated;
+        self.last_sample_at = now;
+
+        // Instantaneous decode tok/s across engine; also capture bursty request tok/s
+        // when a short request completes inside one tick. Use monotonic `total_requests`
+        // rather than `recent.len()`, which caps at 32 entries.
+        let completed_changed = s.total_requests != self.last_completed_count;
+        let mut inst_tps = d_tok as f64 / dt;
+        if inst_tps < 0.1 && completed_changed {
+            if let Some(last) = s.recent.last() {
+                if last.tok_s > inst_tps {
+                    inst_tps = last.tok_s;
+                }
+            }
+        }
+        if inst_tps > self.peak_tps {
+            self.peak_tps = inst_tps;
+        }
+        if self.tps_history.len() >= Self::MAX_SAMPLES {
+            self.tps_history.pop_front();
+        }
+        self.tps_history.push_back(inst_tps);
+
+        let mem_gib = s.phys_footprint_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        if self.mem_gib_history.len() >= Self::MAX_SAMPLES {
+            self.mem_gib_history.pop_front();
+        }
+        self.mem_gib_history.push_back(mem_gib);
+
+        // Sync TTFT history from completed requests
+        if completed_changed {
+            self.last_completed_count = s.total_requests;
+            self.ttft_ms_history.clear();
+            for r in &s.recent {
+                if let Some(ttft) = r.ttft_ms {
+                    self.ttft_ms_history.push_back(ttft);
+                }
+            }
+        }
+    }
+
+    /// Render a complete cyberpunk terminal frame sized to `(cols, rows)`.
+    pub fn render_frame(
+        &self,
+        st: Style,
+        meta: &DashboardMeta,
+        s: &DashboardSample,
+        cols: usize,
+        rows: usize,
+    ) -> String {
+        if cols == 0 || rows == 0 {
+            return "\x1b[H\x1b[J".to_owned();
+        }
+        let cur_tps = self.tps_history.back().copied().unwrap_or(0.0);
+        let uptime = fmt_uptime(self.started.elapsed().as_secs());
+
+        // Ultra-compact fallback when terminal pane is very narrow or short.
+        if cols < 56 || rows < 14 {
+            let mem_cur_gib = s.phys_footprint_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let mut compact = vec![
+                truncate_ansi(
+                    &format!(
+                        "{} {}  {}  http://{}",
+                        st.cyan_bold("INFERRAX"),
+                        st.magenta_bold(&format!("v{VERSION}")),
+                        st.green_bold("LIVE"),
+                        meta.addr
+                    ),
+                    cols,
+                ),
+                truncate_ansi(
+                    &format!(
+                        "{}  ctx:{}  kv:{}  spec:{}",
+                        st.white_bold(&meta.model_name),
+                        fmt_num(meta.max_model_len),
+                        meta.kv_fmt,
+                        meta.spec_label
+                    ),
+                    cols,
+                ),
+                truncate_ansi(
+                    &format!(
+                        "{:.1} tok/s (pk {:.1})  mem:{:.1}G  req:{}  act:{}  up:{}",
+                        cur_tps,
+                        self.peak_tps,
+                        mem_cur_gib,
+                        s.total_requests,
+                        s.active_requests,
+                        uptime
+                    ),
+                    cols,
+                ),
+                truncate_ansi(
+                    &st.muted("Ctrl-C: stop & print debrief (widen pane for full HUD)"),
+                    cols,
+                ),
+            ];
+            compact.truncate(rows);
+            let mut frame = String::with_capacity(compact.len() * (cols + 16));
+            frame.push_str("\x1b[H");
+            for (idx, line) in compact.iter().enumerate() {
+                frame.push_str(line);
+                frame.push_str("\x1b[K");
+                if idx + 1 < compact.len() {
+                    frame.push('\n');
+                }
+            }
+            frame.push_str("\x1b[J");
+            return frame;
+        }
+
+        let w = cols.clamp(56, 168);
+        let wide = w >= 104;
+        let pulse = match self.tick % 4 {
+            0 => st.green_bold("◈ LIVE"),
+            1 => st.cyan_bold("◇ LIVE"),
+            2 => st.green_bold("◈ LIVE"),
+            _ => st.magenta_bold("⟁ LIVE"),
+        };
+        let active_tps: Vec<f64> = self.tps_history.iter().copied().filter(|&v| v > 0.5).collect();
+        let avg_tps = if active_tps.is_empty() {
+            0.0
+        } else {
+            active_tps.iter().sum::<f64>() / active_tps.len() as f64
+        };
+
+        let mut lines_out: Vec<String> = Vec::with_capacity(rows);
+
+        // 1) CYBERPUNK TOP COMMAND DECK BAR
+        let top_left = format!(
+            "{} {} {} {}",
+            st.cyan_bold("INFERRAX"),
+            st.magenta_bold(&format!("v{VERSION}")),
+            st.border("//"),
+            st.badge_cyan(metal_version_badge()),
+        );
+        let live_speed_badge = if cur_tps >= 1.0 {
+            st.badge_magenta(&format!("⚡ {cur_tps:.1} tok/s"))
+        } else if s.active_requests > 0 {
+            st.badge_amber("◈ PREFILLING")
+        } else {
+            st.badge_indigo("IDLE")
+        };
+        let top_right = format!(
+            "{pulse}  {}  {live_speed_badge}  {} {}",
+            st.white_bold(&format!("http://{}", meta.addr)),
+            st.muted("UP"),
+            st.cyan(&uptime),
+        );
+        let header_line1 = {
+            let l_vis = visible_len(&top_left);
+            let r_vis = visible_len(&top_right);
+            let inner = w.saturating_sub(4);
+            let gap = inner.saturating_sub(l_vis + r_vis).max(1);
+            format!("{top_left}{}{top_right}", " ".repeat(gap))
+        };
+        let header_line2 = format!(
+            "{} {}  {} {}  {} {}  {} {}  {} {}  {} {}/{}",
+            st.muted("MODEL"),
+            st.white_bold(&meta.model_name),
+            st.muted("QUANT"),
+            st.cyan_bold(&format!("{}/{}", meta.weights_fmt, meta.act_quant)),
+            st.muted("CTX"),
+            st.cyan(&fmt_num(meta.max_model_len)),
+            st.muted("SPEC"),
+            st.green_bold(&meta.spec_label),
+            st.muted("KV"),
+            st.indigo(&meta.kv_fmt),
+            st.muted("SLOTS"),
+            if s.active_requests > 0 {
+                st.magenta_bold(&s.active_requests.to_string())
+            } else {
+                st.white_bold("0")
+            },
+            st.muted(&meta.concurrency.to_string()),
+        );
+        let hdr_panel = render_hud_panel(
+            st,
+            &st.cyan_bold("NEURAL TELEMETRY DECK"),
+            &format!(
+                "{} {} {}",
+                st.magenta(&meta.harness),
+                st.indigo(&meta.template),
+                st.amber(&format!("◈{}", meta.thinking))
+            ),
+            &[header_line1, header_line2],
+            w,
+        );
+        lines_out.extend(hdr_panel);
+
+        // 2) DUAL HIGH-RES 2x4 BRAILLE OSCILLOSCOPE CHARTS (omitted on very short panes)
+        let show_charts = rows >= 20;
+        let chart_h = if rows >= 36 { 5 } else if rows >= 28 { 4 } else { 3 };
+        let tps_vec: Vec<f64> = self.tps_history.iter().copied().collect();
+        let mem_vec: Vec<f64> = self.mem_gib_history.iter().copied().collect();
+        let ttft_vec: Vec<f64> = self.ttft_ms_history.iter().copied().collect();
+
+        let tps_tag = format!(
+            "{} {} {} {}",
+            st.cyan_bold(&format!("{cur_tps:.1}")),
+            st.muted("avg"),
+            st.indigo(&format!("{avg_tps:.1}")),
+            st.magenta_bold(&format!("pk:{:.1}", self.peak_tps)),
+        );
+        let mem_cur_gib = s.phys_footprint_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mem_pk_gib = s.phys_footprint_peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mem_tag = format!(
+            "{} {} {}",
+            st.green_bold(&format!("{mem_cur_gib:.1}G")),
+            st.muted("pk"),
+            st.amber(&format!("{mem_pk_gib:.1}G")),
+        );
+
+        if show_charts && wide {
+            let left_w = w / 2;
+            let right_w = w - left_w - 1;
+            let mut left_body = render_braille_chart(
+                st,
+                &tps_vec,
+                left_w.saturating_sub(4),
+                chart_h,
+                ChartTheme::CyberVelocity,
+                "tok/s",
+                true,
+            );
+            left_body.push(format!(
+                "{} {}   {} {}",
+                st.muted("TOKENS OUT"),
+                st.cyan_bold(&fmt_num(s.total_tokens_generated as usize)),
+                st.muted("REQUESTS"),
+                st.white_bold(&s.total_requests.to_string()),
+            ));
+            let left_panel = render_hud_panel(
+                st,
+                &st.cyan_bold("THROUGHPUT WAVEFORM"),
+                &tps_tag,
+                &left_body,
+                left_w,
+            );
+
+            let mut right_body = render_braille_chart(
+                st,
+                &mem_vec,
+                right_w.saturating_sub(4),
+                chart_h,
+                ChartTheme::ThermalMem,
+                "GiB",
+                false,
+            );
+            let spark_w = right_w.saturating_sub(28).clamp(8, 28);
+            let ttft_last = ttft_vec
+                .last()
+                .map(|v| format!("{v:.0}ms"))
+                .unwrap_or_else(|| "—".into());
+            right_body.push(format!(
+                "{} {}  {}",
+                st.muted("TTFT"),
+                st.indigo_bold(&ttft_last),
+                render_sparkline(st, &ttft_vec, spark_w),
+            ));
+            let right_panel = render_hud_panel(
+                st,
+                &st.green_bold("UNIFIED MEMORY & TTFT"),
+                &mem_tag,
+                &right_body,
+                right_w,
+            );
+            lines_out.extend(join_panels_lr(&left_panel, &right_panel));
+        } else if show_charts {
+            let mut body = render_braille_chart(
+                st,
+                &tps_vec,
+                w.saturating_sub(4),
+                chart_h,
+                ChartTheme::CyberVelocity,
+                "tok/s",
+                true,
+            );
+            body.push(format!(
+                "{} {}   {} {}   {} {}",
+                st.muted("MEM"),
+                st.green_bold(&format!("{mem_cur_gib:.1}G (pk {mem_pk_gib:.1}G)")),
+                st.muted("OUT"),
+                st.cyan_bold(&fmt_num(s.total_tokens_generated as usize)),
+                st.muted("TTFT"),
+                render_sparkline(st, &ttft_vec, 16),
+            ));
+            lines_out.extend(render_hud_panel(
+                st,
+                &st.cyan_bold("THROUGHPUT WAVEFORM"),
+                &tps_tag,
+                &body,
+                w,
+            ));
+        }
+
+        // 3) TACTICAL SUBSYSTEM HUD GAUGES (EXPERTS • PREFIX CACHE • SPECULATION • UNIFIED RAM)
+        let bar_w = if wide { 14 } else { 10 };
+        let exp_ratio = if meta.expert_budget_bytes > 0 {
+            s.expert_resident_bytes as f64 / meta.expert_budget_bytes as f64
+        } else {
+            0.0
+        };
+        let exp_total_io = s.expert_hits + s.expert_misses;
+        let exp_hit_pct = if exp_total_io > 0 {
+            100.0 * s.expert_hits as f64 / exp_total_io as f64
+        } else {
+            100.0
+        };
+        let g_expert = format!(
+            "{} {} {} {}",
+            st.amber_bold("EXPERTS"),
+            render_hud_bar(st, exp_ratio, bar_w, BarTheme::Thermal),
+            st.white_bold(&format!(
+                "{}/{}",
+                fmt_bytes(s.expert_resident_bytes),
+                fmt_bytes(meta.expert_budget_bytes)
+            )),
+            st.muted(&format!("hit:{exp_hit_pct:.0}%")),
+        );
+
+        let pc_total = s.prefix_hits + s.prefix_misses;
+        let pc_ratio = if pc_total > 0 {
+            s.prefix_hits as f64 / pc_total as f64
+        } else if s.disk_enabled && s.disk_cap_bytes > 0 {
+            s.disk_bytes as f64 / s.disk_cap_bytes as f64
+        } else if s.prefix_capacity > 0 {
+            s.prefix_entries as f64 / s.prefix_capacity as f64
+        } else {
+            0.0
+        };
+        let g_prefix = if s.disk_enabled {
+            format!(
+                "{} {} {} {}",
+                st.green_bold("PREFIX "),
+                render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
+                st.green(&format!(
+                    "RAM:{}/{} SSD:{}e {}/{}",
+                    s.prefix_entries,
+                    s.prefix_capacity,
+                    s.disk_entries,
+                    fmt_bytes(s.disk_bytes as usize),
+                    fmt_bytes(s.disk_cap_bytes as usize)
+                )),
+                st.muted(&format!(
+                    "{}H({}ssd)/{}M {}tok",
+                    s.prefix_hits,
+                    s.disk_hits,
+                    s.prefix_misses,
+                    fmt_num(s.prefix_cached_tokens)
+                )),
+            )
+        } else {
+            format!(
+                "{} {} {} {}",
+                st.green_bold("PREFIX "),
+                render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
+                st.green(&format!("{}/{} slots", s.prefix_entries, s.prefix_capacity)),
+                st.muted(&format!(
+                    "{}H/{}M {}tok",
+                    s.prefix_hits,
+                    s.prefix_misses,
+                    fmt_num(s.prefix_cached_tokens)
+                )),
+            )
+        };
+
+        let spec_ratio = if s.draft_verified > 0 {
+            s.draft_accepted as f64 / s.draft_verified as f64
+        } else {
+            0.0
+        };
+        let g_spec = format!(
+            "{} {} {} {}",
+            st.indigo_bold("SPEC   "),
+            render_hud_bar(st, spec_ratio, bar_w, BarTheme::Violet),
+            if s.draft_verified > 0 {
+                st.cyan_bold(&format!("{:.1}%", spec_ratio * 100.0))
+            } else {
+                st.muted("standby")
+            },
+            st.muted(&format!(
+                "{}/{} (rep:{})",
+                s.draft_accepted, s.draft_verified, s.draft_replayed
+            )),
+        );
+
+        let ram_ratio = if meta.total_ram_bytes > 0 {
+            s.phys_footprint_bytes as f64 / meta.total_ram_bytes as f64
+        } else {
+            0.0
+        };
+        let g_ram = format!(
+            "{} {} {} {}",
+            st.cyan_bold("UNIFIED"),
+            render_hud_bar(st, ram_ratio, bar_w, BarTheme::Thermal),
+            st.white_bold(&format!(
+                "{}/{}",
+                fmt_bytes(s.phys_footprint_bytes as usize),
+                fmt_bytes(meta.total_ram_bytes as usize)
+            )),
+            st.muted(&format!(
+                "mtl:{} shr:{}",
+                fmt_bytes(s.metal_allocated_bytes as usize),
+                fmt_bytes(s.shared_cache_bytes)
+            )),
+        );
+
+        let gauge_lines = if wide {
+            let col_w = (w.saturating_sub(6)) / 2;
+            vec![
+                format!("{}  {}", fit_ansi(&g_expert, col_w), fit_ansi(&g_prefix, col_w)),
+                format!("{}  {}", fit_ansi(&g_spec, col_w), fit_ansi(&g_ram, col_w)),
+            ]
+        } else {
+            vec![g_expert, g_prefix, g_spec, g_ram]
+        };
+        lines_out.extend(render_hud_panel(
+            st,
+            &st.indigo_bold("SUBSYSTEM TELEMETRY"),
+            &st.muted(hardware_chip_badge()),
+            &gauge_lines,
+            w,
+        ));
+
+        // 4) LIVE NEURAL STREAM (IN-FLIGHT + RECENT REQUESTS)
+        // Compute exact remaining rows so the full frame fits inside `rows` without scrolling!
+        let footer_rows = 1usize;
+        let chrome_rows = 2usize; // top + bottom border of stream panel
+        let avail_stream = rows
+            .saturating_sub(lines_out.len() + footer_rows + chrome_rows)
+            .min(18);
+
+        if avail_stream > 0 {
+        let mut stream_lines: Vec<String> = Vec::with_capacity(avail_stream);
+        let spin_glyph = ["◢", "◣", "◤", "◥"][self.tick % 4];
+        for req in &s.in_flight {
+            if stream_lines.len() >= avail_stream {
+                break;
+            }
+            let status_part = if req.ttft_ms.is_some() {
+                st.magenta_bold(&format!("{spin_glyph} STREAM"))
+            } else {
+                st.amber_bold(&format!("{spin_glyph} PREFILL"))
+            };
+            let cache_str = if req.disk_tokens > 0 {
+                format!(" {}", st.cyan(&format!("({} SSD)", req.disk_tokens)))
+            } else if req.cached_tokens > 0 {
+                format!(" {}", st.green(&format!("({} cached)", req.cached_tokens)))
+            } else {
+                String::new()
+            };
+            let spd = if req.live_tok_s > 0.1 {
+                st.cyan_bold(&format!("{:6.1} tok/s", req.live_tok_s))
+            } else {
+                st.amber(&format!("{:5.0}ms...", req.elapsed_ms))
+            };
+            stream_lines.push(format!(
+                "{status_part}  {} {:<20}  {:>5} in{cache_str} {} {:>4} out   {spd}",
+                st.white_bold(&req.method),
+                req.path,
+                req.prompt_tokens,
+                st.magenta("→"),
+                req.output_tokens,
+            ));
+        }
+
+        let max_req_tps = s
+            .recent
+            .iter()
+            .map(|r| r.tok_s)
+            .fold(self.peak_tps.max(10.0), f64::max);
+        let remaining = avail_stream.saturating_sub(stream_lines.len());
+        let start_idx = s.recent.len().saturating_sub(remaining);
+        for req in s.recent[start_idx..].iter().rev() {
+            let status_s = format!("{}", req.status);
+            let status_col = if req.status < 300 {
+                st.green_bold(&status_s)
+            } else if req.status < 500 {
+                st.amber_bold(&status_s)
+            } else {
+                st.red_bold(&status_s)
+            };
+            let cache_part = if req.disk_tokens > 0 {
+                format!(" {}", st.cyan(&format!("({}⚡ssd)", req.disk_tokens)))
+            } else if req.cached_tokens > 0 {
+                format!(" {}", st.green(&format!("({}⚡)", req.cached_tokens)))
+            } else if req.miss_cached_len > 0 && req.miss_lcp > 0 {
+                format!(" {}", st.muted(&format!("(miss@{}/{})", req.miss_lcp, req.miss_cached_len)))
+            } else {
+                String::new()
+            };
+            let speed_s = if req.tok_s > 0.0 {
+                let ratio = (req.tok_s / max_req_tps).clamp(0.0, 1.0);
+                let mini = if wide {
+                    format!(" {}", render_hud_bar(st, ratio, 6, BarTheme::Cyan))
+                } else {
+                    String::new()
+                };
+                format!("{}{mini}", st.cyan_bold(&format!("{:6.1} t/s", req.tok_s)))
+            } else {
+                st.muted("     - t/s")
+            };
+            let lat = if let Some(ttft) = req.ttft_ms {
+                st.muted(&format!("ttft {:>5.0}ms  tot {:>5.0}ms", ttft, req.elapsed_ms))
+            } else {
+                st.muted(&format!("tot {:>5.0}ms", req.elapsed_ms))
+            };
+            let mut badges = String::new();
+            if req.stream {
+                badges.push_str(&format!(" {}", st.muted("sse")));
+            }
+            if req.disk_tokens > 0 {
+                badges.push_str(&format!(" {}", st.cyan_bold("⚡ssd")));
+            } else if req.cached_tokens > 0 {
+                badges.push_str(&format!(" {}", st.green_bold("⚡cache")));
+            }
+            if req.used_thinking {
+                badges.push_str(&format!(" {}", st.indigo("◈think")));
+            }
+            if req.used_tools {
+                badges.push_str(&format!(" {}", st.amber("⚙tool")));
+            }
+            stream_lines.push(format!(
+                "{}  {status_col}  {} {:<19} {:>5} in{cache_part} {} {:>4} out  {speed_s}  {lat}{badges}",
+                st.muted(&req.clock),
+                st.white_bold(&req.method),
+                req.path,
+                req.prompt_tokens,
+                st.muted("→"),
+                req.output_tokens,
+            ));
+        }
+
+        if stream_lines.is_empty() {
+            stream_lines.push(format!(
+                "{}  {} {}",
+                st.cyan("◈"),
+                st.muted("Awaiting neural links on"),
+                st.white_bold(&format!("http://{}/v1  •  http://{}/v1/messages", meta.addr, meta.addr)),
+            ));
+            if avail_stream >= 2 {
+                stream_lines.push(format!(
+                    "{}  {}",
+                    st.indigo("▸"),
+                    st.dim(&format!(
+                        "Claude Code: ANTHROPIC_BASE_URL=http://{} ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY=\"\" claude --model {}",
+                        meta.addr, meta.model_name
+                    )),
+                ));
+            }
+        }
+        stream_lines.truncate(avail_stream);
+        while stream_lines.len() < avail_stream {
+            stream_lines.push(String::new());
+        }
+
+        let stream_tag = format!(
+            "{} active  •  {} total",
+            if s.active_requests > 0 {
+                st.magenta_bold(&s.active_requests.to_string())
+            } else {
+                st.muted("0")
+            },
+            st.white_bold(&s.total_requests.to_string()),
+        );
+        lines_out.extend(render_hud_panel(
+            st,
+            &st.magenta_bold("LIVE NEURAL STREAM"),
+            &stream_tag,
+            &stream_lines,
+            w,
+        ));
+        }
+
+        // 5) FOOTER BAR
+        let footer = format!(
+            "  {} {}  {}  {} {}  {}  {}",
+            st.cyan("OAI"),
+            st.muted(&format!("http://{}/v1", meta.addr)),
+            st.border("│"),
+            st.indigo("ANTHROPIC"),
+            st.muted(&format!("http://{}", meta.addr)),
+            st.border("│"),
+            st.muted("Ctrl-C: detach & print session debrief"),
+        );
+        if lines_out.len() < rows {
+            lines_out.push(truncate_ansi(&footer, w));
+        }
+        lines_out.truncate(rows);
+
+        let mut frame = String::with_capacity(lines_out.len() * (w + 32));
+        frame.push_str("\x1b[H");
+        for (idx, line) in lines_out.iter().enumerate() {
+            frame.push_str(line);
+            frame.push_str("\x1b[K");
+            if idx + 1 < lines_out.len() {
+                frame.push('\n');
+            }
+        }
+        frame.push_str("\x1b[J");
+        frame
+    }
+}
+
+impl Default for DashboardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// Help & Plain Access Log Output
+// ============================================================================
+
+/// Print main `--help` output to `stdout` (or `stderr` on usage error).
+pub fn print_help(to_stderr: bool) {
+    let st = if to_stderr { Style::stderr() } else { Style::stdout() };
+    let mut s = String::new();
+    s.push_str(&banner(st));
+
+    let section = |title: &str| {
+        format!(
+            "  {} {}\n",
+            st.magenta_bold("◢"),
+            st.indigo_bold(title)
+        )
+    };
+    let row = |cmd: &str, args: &str, desc: &str| {
+        let lhs = if args.is_empty() {
+            st.cyan_bold(cmd)
+        } else {
+            format!("{} {}", st.cyan_bold(cmd), st.muted(args))
+        };
+        let pad = 34usize.saturating_sub(visible_len(&lhs));
+        format!("    {lhs}{} {}\n", " ".repeat(pad), desc)
+    };
+
+    s.push_str(&format!(
+        "  {} {} {}\n\n",
+        st.white_bold("Usage:"),
+        st.cyan_bold("inferrax"),
+        st.muted("<command> [options]  |  inferrax --model <PATH|ORG/REPO> [serve options]")
+    ));
+
+    s.push_str(&section("SERVING, LAUNCHING & INTERACTIVE DECK"));
+    s.push_str(&row("serve", "--model <SPEC> [options]", "OpenAI/Anthropic HUD server, or serve + launch --harness <CLI>"));
+    s.push_str(&row("launch", "<HARNESS> --model <SPEC>", "Configure & launch agent CLI (xerxes, hermes, claude, codex, opencode)"));
+    s.push_str(&row("chat", "--model <SPEC> [options]", "Interactive terminal chat with live speed charts & cache HUD"));
+    s.push('\n');
+
+    s.push_str(&section("RAX PACKING & HUGGING FACE HUB"));
+    s.push_str(&row("pack", "<SRC> --out <DST> [--quant]", "Pack SafeTensors/MLX/HF repo into zero-requant .rax checkpoint"));
+    s.push_str(&row("convert", "<SRC> --out <DST> [--quant]", "Alias for `pack` (single .rax file or sharded .rax directory)"));
+    s.push_str(&row("push", "<LOCAL> <ORG/REPO> [options]", "Create/update HF Hub repo and upload .rax/checkpoint via LFS"));
+    s.push('\n');
+
+    s.push_str(&section("GENERATION & BATCHING"));
+    s.push_str(&row("generate", "<MODEL> <PROMPT> <N>", "Stream greedy text generation from a prompt"));
+    s.push_str(&row("decode", "<MODEL> <IDS> <N>", "Run raw comma-separated token IDs"));
+    s.push_str(&row("batch", "<MODEL> <N> <CC> <BUDGET> ...", "Continuous-batched generation across multiple prompts"));
+    s.push('\n');
+
+    s.push_str(&section("BENCHMARKS & DIAGNOSTICS"));
+    s.push_str(&row("cache", "<status|clear> [--dir <PATH>]", "Inspect or clear persistent SSD prefix KV cache"));
+    s.push_str(&row("bench-decode", "<MODEL> <PROMPT> <N>", "JSON decode latency, TTFT, and cache telemetry"));
+    s.push_str(&row("bench-batch", "<MODEL> <N> <CC> <BUDGET> ...", "JSON batched + speculative throughput benchmark"));
+    s.push_str(&row("inspect", "<PATH|FILE.rax|REPO> [--verify]", "Inspect .rax or SafeTensors layout, quantization & SHA-256"));
+    s.push_str(&row("bench", "[--small]", "Microbenchmark verified resident Metal MoE block"));
+    s.push('\n');
+
+    s.push_str(&section("QUICK LAUNCH"));
+    s.push_str(&format!(
+        "    {} {}\n",
+        st.magenta_bold("❯"),
+        st.white_bold("inferrax serve --model Inferrax/Qwen4-35B-A3B-rax --harness xerxes --cc 4 --max-model-len 131k")
+    ));
+    s.push_str(&format!(
+        "    {} {}\n",
+        st.magenta_bold("❯"),
+        st.white_bold("inferrax launch hermes --model Inferrax/Qwen4-35B-A3B-rax --max-model-len 131k")
+    ));
+    s.push_str(&format!(
+        "    {} {}\n",
+        st.magenta_bold("❯"),
+        st.white_bold("inferrax pack  ./model-dir --out ./model-mxfp4.rax --quant mxfp4")
+    ));
+    s.push_str(&format!(
+        "    {} {}\n",
+        st.magenta_bold("❯"),
+        st.white_bold("inferrax push  ./model-mxfp4.rax org/model-rax --private")
+    ));
+    s.push('\n');
+    s.push_str(&format!(
+        "  Run {} for detailed flags on any command.\n\n",
+        st.cyan("inferrax help <command>")
+    ));
+
+    if to_stderr {
+        eprint!("{s}");
+    } else {
+        print!("{s}");
+    }
+}
+
+/// Print subcommand-specific help. Returns `Err` for unknown subcommands.
+pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
+    let st = Style::stdout();
+    let mut s = String::new();
+    s.push_str(&banner(st));
+    let flag = |f: &str, desc: &str| {
+        let lhs = st.cyan(f);
+        let pad = 34usize.saturating_sub(visible_len(&lhs));
+        format!("    {lhs}{} {desc}\n", " ".repeat(pad))
+    };
+
+    match cmd {
+        "serve" | "launch" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold(if cmd == "launch" { "inferrax launch" } else { "inferrax serve" }),
+                st.muted(if cmd == "launch" {
+                    "<xerxes|hermes|claude|codex|opencode> --model <SPEC> [options] [-- <harness args...>]"
+                } else {
+                    "--model <PATH|FILE.rax|ORG/REPO> [options] [-- <harness args...>]"
+                })
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("NETWORK, MODEL & HARNESS")));
+            s.push_str(&flag("--model <SPEC>", "Local dir, .rax file, or HF repo (org/repo[@rev][:subpath])"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
+            s.push_str(&flag("--harness <NAME>", "Server: openai (default), chat  |  Launchers: xerxes, hermes, claude, codex, opencode"));
+            s.push_str(&flag("--config-only, --no-launch", "Write harness config & keep server in foreground without spawning CLI"));
+            s.push_str(&flag("-- <ARGS...>", "Forward trailing arguments verbatim to the launched harness CLI"));
+            s.push_str(&flag("--host <HOST>", "Bind address (default: 127.0.0.1)"));
+            s.push_str(&flag("--port <PORT>", "Listen port (default: 11559; ephemeral auto-port in launcher mode)"));
+            s.push_str(&flag("--model-name <NAME>", "Advertised model ID (default: repo or directory name)"));
+            s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
+            s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
+            s.push_str(&flag("--max-model-len <N|32k|131k>", "Max context length (supports k/m suffixes, e.g. 32k=32768, 131k=131072)"));
+            s.push_str(&flag("--cc, --concurrency <N>", "Max concurrent active requests (default: 8)"));
+            s.push_str(&flag("--token-budget <N|24k>", "Scheduled positions per scheduler tick (default: 24576)"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
+            s.push_str(&flag("--plain, --no-tui", "Disable full-screen live chart HUD and print scrolling logs"));
+            s.push('\n');
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SPECULATION & CACHES")));
+            s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors"));
+            s.push_str(&flag("--no-draft", "Disable built-in MTP/DSpark and companion draft auto-detection"));
+            s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4 (DFlash2) / mxfp8 (DSpark), int4, int8, bf16"));
+            s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive Dinkelbach depth (auto) or fixed probability clip"));
+            s.push_str(&flag("--lookahead <N>", "Max draft window (0..15; 0 disables built-in MTP)"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
+            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
+            s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory (default: ~/.cache/inferrax/kv-cache)"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; e.g. 32g, 0 disables)"));
+            s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
+            s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
+            s.push_str(&flag("--prefix-cache-key-file <PATH>", "Optional 256-bit key file (32B raw or 64 hex) for AES-256-GCM encryption"));
+            s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
+            s.push('\n');
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("ENDPOINTS")));
+            s.push_str("    OpenAI:     POST /v1/chat/completions • POST /v1/responses • POST /v1/completions • GET /v1/models\n");
+            s.push_str("    Anthropic:  POST /v1/messages • POST /v1/messages/count_tokens\n");
+            s.push_str("    Harness:    GET /v1/harness • GET /api/v0/models • GET /props • GET /health • POST /v1/cache/clear\n\n");
+        }
+        "pack" | "convert" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax pack"),
+                st.muted("<SRC_DIR|FILE.rax|ORG/REPO> --out <DST.rax|DIR> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--out, -o <PATH>", "Output .rax file (single self-contained) or directory (sharded + manifest.rax.json)"));
+            s.push_str(&flag("--quant <FMT>", "Pre-pack eligible 2D weights to quant format (mxfp4, mxfp8, nvfp4, int4, int8, bf16, fp16, native)"));
+            s.push_str(&flag("--quant-lm-head", "Also quantize lm_head under 4-bit target formats"));
+            s.push_str(&flag("--shard-size <SIZE>", "Max shard size for sharded output (e.g. 4g, 2048m; default: 4GiB)"));
+            s.push_str(&flag("--push <ORG/REPO>", "Immediately publish packed output to Hugging Face Hub"));
+            s.push_str(&flag("--private", "Create Hugging Face repo as private when using --push"));
+            s.push_str(&flag("--message <MSG>", "Commit summary when using --push"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face source revision when packing from a repo"));
+            s.push_str(&flag("--offline", "Resolve HF source from local cache only"));
+            s.push('\n');
+        }
+        "push" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax push"),
+                st.muted("<LOCAL_DIR_OR_RAX> <ORG/REPO> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--private", "Create repository as private if it does not yet exist"));
+            s.push_str(&flag("--quant <FMT>", "Pack source to .rax in <FMT> before uploading"));
+            s.push_str(&flag("--shard-size <SIZE>", "Max shard size when packing with --quant (default: 4GiB)"));
+            s.push_str(&flag("--quant-lm-head", "Also quantize lm_head when packing with 4-bit --quant"));
+            s.push_str(&flag("--message <MSG>", "Commit summary (default: Upload inferrax checkpoint)"));
+            s.push_str(&flag("--revision <BRANCH>", "Target branch on Hugging Face Hub (default: main)"));
+            s.push('\n');
+        }
+        "inspect" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax inspect"),
+                st.muted("<DIR|FILE.rax|ORG/REPO> [FILTER] [--verify]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--verify", "Verify SHA-256 header, payload, tensor, and asset checksums (.rax)"));
+            s.push_str(&flag("--filter <SUBSTR>", "Only print tensors whose name contains <SUBSTR>"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face revision override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only"));
+            s.push('\n');
+        }
+        "chat" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax chat"),
+                st.muted("--model <PATH|FILE.rax|ORG/REPO> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--model, -m <SPEC>", "Local dir, .rax file, or HF repo (positional also accepted)"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
+            s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors for 2x+ streaming"));
+            s.push_str(&flag("--no-draft", "Disable built-in MTP/DSpark and companion draft auto-detection"));
+            s.push_str(&flag("--lookahead <N>", "Max draft window (0..15; 0 disables built-in MTP)"));
+            s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
+            s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
+            s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4 (DFlash2) / mxfp8 (DSpark), int4, int8, bf16"));
+            s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive depth control (default: auto)"));
+            s.push_str(&flag("--thinking, --effort <LEVEL>", "Initial reasoning effort: off, low, medium, high, xhigh (default: high)"));
+            s.push_str(&flag("--system <PROMPT>", "Optional system instruction"));
+            s.push_str(&flag("--max-model-len <N|32k|131k>", "Max context length (default: 32768 for Qwen4/Mistral5)"));
+            s.push_str(&flag("--max-tokens <N>", "Max generated tokens per turn (default: unlimited up to max-model-len)"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache (default: auto)"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
+            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
+            s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; default: 32g, 0 disables)"));
+            s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
+            s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
+            s.push_str(&flag("--prefix-cache-key-file <PATH>", "Optional 256-bit key file (32B raw or 64 hex) for AES-256-GCM encryption"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
+            s.push('\n');
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SLASH COMMANDS IN CHAT")));
+            s.push_str(&flag("/think <off|low|medium|high|xhigh>", "Switch reasoning mode on the fly"));
+            s.push_str(&flag("/clear", "Reset conversation history"));
+            s.push_str(&flag("/stats", "Show live Braille throughput chart & cache/spec gauges"));
+            s.push_str(&flag("/exit, /quit", "Exit chat session"));
+            s.push('\n');
+        }
+        "generate" | "decode" | "bench-decode" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold(&format!("inferrax {cmd}")),
+                st.muted("<MODEL|ORG/REPO> <PROMPT|IDS> <NEW_TOKENS> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format (mxfp4, nvfp4, int4, int8, bf16, fp16, native)"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
+            s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16)"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
+            s.push_str(&flag("--draft <PATH>", "Inkling-2 mtp.safetensors (for DFlash2 use `chat`, `serve`, or `batch`)"));
+            s.push_str(&flag("--no-draft", "Disable built-in MTP/DSpark speculation"));
+            s.push_str(&flag("--lookahead <N>", "Built-in MTP depth (0 disables)"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only"));
+            s.push('\n');
+        }
+        "batch" | "bench-batch" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold(&format!("inferrax {cmd}")),
+                st.muted("<MODEL|ORG/REPO> <NEW_TOKENS> <CC> <TOKEN_BUDGET> <PROMPT...> [options]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
+            s.push_str(&flag("--no-draft", "Disable companion/built-in speculative drafting"));
+            s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4, mxfp8, int4, int8, bf16"));
+            s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive throughput depth (auto) or fixed probability clip"));
+            s.push_str(&flag("--lookahead <N>", "Max draft window"));
+            s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format"));
+            s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision"));
+            s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget"));
+            s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget"));
+            s.push_str(&flag("--max-model-len <N|32k|131k>", "Max sequence context length"));
+            s.push_str(&flag("--revision <REV>", "Hugging Face revision override"));
+            s.push_str(&flag("--offline", "Use local Hugging Face cache only"));
+            s.push('\n');
+        }
+        "bench" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax bench"),
+                st.muted("[--small]")
+            ));
+            s.push_str(&flag("--small", "Run smaller 320x288 resident Metal MoE microbenchmark"));
+            s.push('\n');
+        }
+        "cache" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax cache"),
+                st.muted("<status|clear> [--dir <PATH>]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SUBCOMMANDS")));
+            s.push_str(&flag("status", "Show cached models, entry counts, and SSD disk usage"));
+            s.push_str(&flag("clear", "Delete all cached `.kvcache` snapshots in the cache directory"));
+            s.push('\n');
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--dir, --prefix-cache-dir <PATH>", "Cache root directory (default: $INFERRAX_CACHE_DIR/kv-cache or ~/.cache/inferrax/kv-cache)"));
+            s.push('\n');
+        }
+        other => {
+            return Err(format!(
+                "unknown help topic '{other}' (run `inferrax --help` for all commands)"
+            ));
+        }
+    }
+    print!("{s}");
+    Ok(())
+}
+
+/// Live one-line server access log entry (used in `--plain` / non-TTY mode).
+pub struct RequestLog<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub status: u16,
+    pub stream: bool,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub miss_lcp: usize,
+    pub miss_cached_len: usize,
+    pub output_tokens: usize,
+    pub elapsed_ms: f64,
+    pub ttft_ms: Option<f64>,
+    pub used_thinking: bool,
+    pub used_tools: bool,
+}
+
+pub fn log_server_request_with_disk(r: &RequestLog<'_>, disk_tokens: usize) {
+    let st = Style::stderr();
+    let ts = st.muted(&clock_hms());
+    let status_s = format!("{}", r.status);
+    let status_colored = if r.status < 300 {
+        st.green_bold(&status_s)
+    } else if r.status < 500 {
+        st.amber_bold(&status_s)
+    } else {
+        st.red_bold(&status_s)
+    };
+    let tok_s = compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
+
+    let cache_part = if disk_tokens > 0 {
+        format!(
+            " {}",
+            st.cyan(&format!("({disk_tokens} SSD)"))
+        )
+    } else if r.cached_tokens > 0 {
+        format!(
+            " {}",
+            st.green(&format!("({} cached)", r.cached_tokens))
+        )
+    } else if r.miss_cached_len > 0 && r.miss_lcp > 0 {
+        format!(
+            " {}",
+            st.muted(&format!("(miss@{}/{})", r.miss_lcp, r.miss_cached_len))
+        )
+    } else {
+        String::new()
+    };
+
+    let mut badges = String::new();
+    if r.stream {
+        badges.push_str(&format!(" {}", st.muted("sse")));
+    }
+    if disk_tokens > 0 {
+        badges.push_str(&format!(" {}", st.cyan_bold("⚡ssd")));
+    } else if r.cached_tokens > 0 {
+        badges.push_str(&format!(" {}", st.green_bold("⚡cache")));
+    }
+    if r.used_thinking {
+        badges.push_str(&format!(" {}", st.indigo("◈think")));
+    }
+    if r.used_tools {
+        badges.push_str(&format!(" {}", st.amber("⚙tool")));
+    }
+
+    let speed = if tok_s > 0.0 {
+        st.cyan_bold(&format!("{tok_s:6.1} tok/s"))
+    } else {
+        st.muted("     - tok/s")
+    };
+    let latency = if let Some(ttft) = r.ttft_ms {
+        st.muted(&format!("ttft {:4.0}ms  total {:5.0}ms", ttft, r.elapsed_ms))
+    } else {
+        st.muted(&format!("total {:5.0}ms", r.elapsed_ms))
+    };
+
+    eprintln!(
+        "  {ts}  {status_colored}  {} {:<22}  {:>4} in{cache_part} {} {:>4} out   {speed}   {latency}{badges}",
+        st.white_bold(r.method),
+        r.path,
+        r.prompt_tokens,
+        st.magenta("→"),
+        r.output_tokens,
+    );
+}
+
+pub fn log_server_request(r: &RequestLog<'_>) {
+    log_server_request_with_disk(r, 0);
+}
+
+/// Compute decode throughput (tok/s) excluding TTFT when `output_tokens > 1`.
+pub fn compute_tok_s(output_tokens: usize, elapsed_ms: f64, ttft_ms: Option<f64>) -> f64 {
+    if output_tokens == 0 || elapsed_ms <= 0.0 {
+        return 0.0;
+    }
+    let decode_ms = match ttft_ms {
+        Some(ttft) if output_tokens > 1 && elapsed_ms > ttft => elapsed_ms - ttft,
+        _ => elapsed_ms,
+    };
+    let n = if ttft_ms.is_some() && output_tokens > 1 {
+        (output_tokens - 1) as f64
+    } else {
+        output_tokens as f64
+    };
+    n / (decode_ms / 1000.0).max(1e-6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_style(color: bool, truecolor: bool) -> Style {
+        Style {
+            color,
+            truecolor,
+            tty: color,
+        }
+    }
+
+    #[test]
+    fn braille_chart_renders_exact_rows_and_valid_braille_glyphs() {
+        let st = test_style(true, true);
+        let samples = vec![12.0, 48.0, 95.0, 142.0, 171.5, 165.0, 175.0, 130.0, 180.0];
+        let rows = render_braille_chart(st, &samples, 44, 5, ChartTheme::CyberVelocity, "tok/s", true);
+        assert_eq!(rows.len(), 5);
+        for row in &rows {
+            assert!(visible_len(row) <= 44, "row exceeded width: {}", visible_len(row));
+        }
+        // Must contain actual Unicode Braille characters (U+2800..U+28FF)
+        let has_braille = rows
+            .iter()
+            .any(|r| r.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)));
+        assert!(has_braille, "expected braille waveform glyphs");
+    }
+
+    #[test]
+    fn truncate_ansi_and_fit_ansi_never_exceed_width() {
+        let st = test_style(true, true);
+        let s = format!("{} {} {}", st.cyan_bold("INFERRAX"), st.magenta_bold("CYBERPUNK"), st.green("1234567890"));
+        assert_eq!(visible_len(&fit_ansi(&s, 14)), 14);
+        assert_eq!(visible_len(&fit_ansi(&s, 40)), 40);
+        assert!(visible_len(&truncate_ansi(&s, 10)) <= 10);
+    }
+
+    #[test]
+    fn dashboard_frame_fits_narrow_and_wide_terminals_cleanly() {
+        let meta = DashboardMeta {
+            addr: "127.0.0.1:8085".into(),
+            model_name: "Mistral-Large-5-95B-A7B".into(),
+            harness: "xerxes".into(),
+            template: "mistral".into(),
+            thinking: "high".into(),
+            weights_fmt: "mxfp4".into(),
+            act_quant: "auto".into(),
+            max_model_len: 131_072,
+            concurrency: 4,
+            token_budget: 24576,
+            spec_label: "MTP d=4".into(),
+            kv_fmt: "fp16".into(),
+            expert_budget_bytes: 16usize << 30,
+            total_ram_bytes: 64u64 << 30,
+        };
+        let mut state = DashboardState::new();
+        let sample = DashboardSample {
+            active_requests: 1,
+            total_requests: 5,
+            total_tokens_generated: 1200,
+            prefix_capacity: 4,
+            prefix_entries: 3,
+            prefix_hits: 3,
+            prefix_misses: 2,
+            prefix_cached_tokens: 82_000,
+            disk_enabled: true,
+            disk_entries: 6,
+            disk_bytes: 3u64 << 30,
+            disk_cap_bytes: 32u64 << 30,
+            disk_hits: 2,
+            disk_misses: 1,
+            disk_tokens_restored: 54_000,
+            draft_verified: 400,
+            draft_accepted: 320,
+            draft_replayed: 0,
+            expert_resident_bytes: 12usize << 30,
+            expert_hits: 950,
+            expert_misses: 50,
+            shared_cache_bytes: 2300 << 20,
+            phys_footprint_bytes: 28u64 << 30,
+            phys_footprint_peak_bytes: 29u64 << 30,
+            metal_allocated_bytes: 22u64 << 30,
+            in_flight: vec![LiveReqView {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                stream: true,
+                prompt_tokens: 37292,
+                cached_tokens: 36800,
+                disk_tokens: 36800,
+                output_tokens: 142,
+                elapsed_ms: 1900.0,
+                ttft_ms: Some(420.0),
+                live_tok_s: 95.8,
+            }],
+            recent: vec![CompletedReqView {
+                clock: "20:10:01".into(),
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                status: 200,
+                stream: true,
+                prompt_tokens: 17304,
+                cached_tokens: 17200,
+                disk_tokens: 17200,
+                miss_lcp: 0,
+                miss_cached_len: 0,
+                output_tokens: 322,
+                elapsed_ms: 2800.0,
+                ttft_ms: Some(510.0),
+                tok_s: 140.2,
+                used_thinking: true,
+                used_tools: true,
+            }],
+        };
+        for _ in 0..8 {
+            state.push_sample(&sample);
+        }
+        for &(cols, rows) in &[(80usize, 24usize), (118, 34), (160, 44)] {
+            for &tc in &[false, true] {
+                let st = test_style(true, tc);
+                let frame = state.render_frame(st, &meta, &sample, cols, rows);
+                let lines: Vec<&str> = frame.split('\n').collect();
+                assert!(
+                    lines.len() <= rows,
+                    "frame rows {} exceeded terminal height {} at {}x{}",
+                    lines.len(),
+                    rows,
+                    cols,
+                    rows
+                );
+                for (i, line) in lines.iter().enumerate() {
+                    let vis = visible_len(line);
+                    assert!(
+                        vis <= cols,
+                        "line {i} vis={vis} exceeded cols={cols} at {}x{}",
+                        cols,
+                        rows
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_terminals_and_extreme_values_never_panic_or_overflow_bounds() {
+        let st = test_style(true, true);
+        let meta = DashboardMeta {
+            addr: "127.0.0.1:8085".into(),
+            model_name: "Very-Long-Model-Name-With-Unicode-⚡-1234567890".into(),
+            harness: "xerxes".into(),
+            template: "qwen4".into(),
+            thinking: "xhigh".into(),
+            weights_fmt: "mxfp4".into(),
+            act_quant: "auto".into(),
+            max_model_len: 131_072,
+            concurrency: 8,
+            token_budget: 24576,
+            spec_label: "DFLASH2".into(),
+            kv_fmt: "int8".into(),
+            expert_budget_bytes: 16usize << 30,
+            total_ram_bytes: 64u64 << 30,
+        };
+        let state = DashboardState::new();
+        let sample = DashboardSample::default();
+
+        for &(cols, rows) in &[
+            (0usize, 0usize),
+            (1, 1),
+            (5, 2),
+            (10, 3),
+            (19, 5),
+            (55, 13),
+            (56, 14),
+            (104, 20),
+        ] {
+            let frame = state.render_frame(st, &meta, &sample, cols, rows);
+            if cols == 0 || rows == 0 {
+                assert_eq!(frame, "\x1b[H\x1b[J");
+                continue;
+            }
+            let lines: Vec<&str> = frame.split('\n').collect();
+            assert!(
+                lines.len() <= rows,
+                "rows {} exceeded {rows} at {cols}x{rows}",
+                lines.len()
+            );
+            for (i, line) in lines.iter().enumerate() {
+                let vis = visible_len(line);
+                assert!(
+                    vis <= cols,
+                    "line {i} vis={vis} exceeded cols={cols} at {cols}x{rows}"
+                );
+            }
+        }
+
+        // Non-finite & extreme values in braille chart and HUD bar must never panic or exceed width.
+        let extreme = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 999_999_999.0, 1e12, f64::MAX];
+        for width in [4usize, 8, 12, 16, 44] {
+            let rows = render_braille_chart(
+                st,
+                &extreme,
+                width,
+                4,
+                ChartTheme::CyberVelocity,
+                "tok/s",
+                true,
+            );
+            assert_eq!(rows.len(), 4);
+            for (i, r) in rows.iter().enumerate() {
+                assert!(
+                    visible_len(r) <= width,
+                    "braille row {i} vis={} exceeded width={width}",
+                    visible_len(r)
+                );
+            }
+        }
+        let _ = render_hud_bar(st, f64::NAN, 10, BarTheme::Thermal);
+        let _ = render_hud_bar(st, f64::INFINITY, 10, BarTheme::Thermal);
+        let _ = render_hud_bar(st, f64::NEG_INFINITY, 10, BarTheme::Thermal);
+    }
+
+    #[test]
+    fn prefix_hud_does_not_double_count_ssd_only_hits_or_misses() {
+        let st = test_style(false, false);
+        let meta = DashboardMeta {
+            addr: "127.0.0.1:8085".into(),
+            model_name: "TestModel".into(),
+            harness: "none".into(),
+            template: "chatml".into(),
+            thinking: "off".into(),
+            weights_fmt: "native".into(),
+            act_quant: "auto".into(),
+            max_model_len: 32_768,
+            concurrency: 1,
+            token_budget: 4096,
+            spec_label: "off".into(),
+            kv_fmt: "fp16".into(),
+            expert_budget_bytes: 0,
+            total_ram_bytes: 32u64 << 30,
+        };
+        let state = DashboardState::new();
+        let sample = DashboardSample {
+            prefix_capacity: 0,
+            prefix_entries: 0,
+            prefix_hits: 2,
+            prefix_misses: 1,
+            prefix_cached_tokens: 4096,
+            disk_enabled: true,
+            disk_entries: 2,
+            disk_bytes: 100 << 20,
+            disk_cap_bytes: 32u64 << 30,
+            disk_hits: 2,
+            disk_misses: 1,
+            disk_tokens_restored: 4096,
+            ..DashboardSample::default()
+        };
+        let frame = state.render_frame(st, &meta, &sample, 180, 36);
+        assert!(frame.contains("2H(2ssd)/1M"), "expected exact 2H(2ssd)/1M without double-counting, got:\n{frame}");
+        assert!(frame.contains("▰▰▰▰▰▰▰▰▰▱▱▱▱▱"), "expected 2/3 bar ratio (9/14 filled), got:\n{frame}");
+    }
+}
